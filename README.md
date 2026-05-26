@@ -1,7 +1,5 @@
 # Analysis-of-Categorical-Data-Project-1
 
-# Loan Approval Prediction using Logistic Regression
-
 This project applies **binary logistic regression** to predict loan approval outcomes using applicant information such as marital status, credit history, and property area. The analysis focuses on identifying the most important predictors of loan approval while evaluating model performance and assumptions.
 
 ## Project Overview
