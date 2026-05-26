@@ -1,0 +1,385 @@
+---
+title: "Loan Approval Prediction using Logistic Regression"
+subtitle: "Analysis of Categorical Data (DSCI 4413) - Project 1"
+author: "Omar Moustafa (900222400) & Nour Kahky (900221042)"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    latex_engine: xelatex
+    highlight: arrow
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: cosmo
+    highlight: arrow
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+---
+
+# Introduction
+
+Loan approval is one of the most consequential and high-volume decisions made by financial institutions. Approving a loan that goes into default is costly, while denying credit to a creditworthy applicant represents both a missed business opportunity and a potential fairness concern. Automating this process with statistical models can improve both speed and consistency.
+
+In this project, we build and evaluate a **binary logistic regression model** to predict whether a loan application will be approved (`Loan_Status = Y`) or denied (`Loan_Status = N`). Therefore, logistic regression is the natural choice as the response variable is binary, setting us on the path of quantifying the effect of each predictor on the log-odds of loan approval. The resulting model will prove highly interpretable, which is an essential property in any regulated lending environment.
+
+The dataset contains a total of 614 loan applications described by 12 applicant and loan characteristics, including demographic information (gender, marital status, number of dependents, education), financial information (applicant income, co-applicant income, loan amount and term), credit history, and property area. After removing incomplete records, 529 complete observations are available for a thorough analysis.
+
+Our workflow proceeds through the following four stages:
+
+1. **Data Preparation:** Loading, cleaning, and type-casting variables.
+2. **Model Selection:** Fitting a full logistic regression model and using stepwise AIC-based selection to identify the most parsimonious model.
+3. **Model Diagnostics:** Checking for multicollinearity, assessing goodness of fit, and examining diagnostic plots.
+4. **Interaction Effect & Model Evaluation:** Augmenting the model with a theoretically motivated interaction term, and comparing both models using ROC/AUC analysis and a confusion matrix.
+
+---
+
+```{r libraries}
+library(dplyr)
+library(ggplot2)
+library(MASS)
+library(car)
+library(pscl)
+library(ROCR)
+library(pROC)
+library(caret)
+```
+
+---
+
+# Data Preparation
+
+We begin by loading the dataset and performing the necessary preprocessing steps. Missing values are removed using `na.omit`, and all of the categorical variables are cast to factors so that R treats them correctly in the model.
+
+```{r data-preparation}
+loan <- read.csv("Loan_Data.csv")
+
+head(loan)
+
+loan <- loan[loan$Married != "", ]
+
+loan <- na.omit(loan)
+
+loan$Gender <- as.factor(loan$Gender)
+loan$Married <- as.factor(loan$Married)
+loan$Dependents <- as.factor(loan$Dependents)
+loan$Education <- as.factor(loan$Education)
+loan$Self_Employed <- as.factor(loan$Self_Employed)
+loan$Property_Area <- as.factor(loan$Property_Area)
+loan$Loan_Status <- as.factor(loan$Loan_Status)
+
+glimpse(loan)
+summary(loan)
+```
+
+**Key observations from the data summary:**
+
+- After removing 87 rows with missing values, **527 complete observations** remain across 13 variables.
+- The dataset is **imbalanced**: 364 applications were approved (Y) versus 163 denied (N), a roughly 69/31 split. This will be important when interpreting model accuracy in the later sections. 
+- The majority of applicants are **male** (420 out of 527), **married** (339), and **graduates** (421).
+- **Applicant income** is right-skewed (median = 3814; max = 81000), suggesting the presence of high-income outliers.
+- **Credit history** is binary (0 or 1), with approximately 85% of applicants recording a positive credit history, reflecting the sample's generally creditworthy composition.
+- The **loan amount term** is highly concentrated at 360 months (30 years), suggesting that it is a low-variance predictor.
+- **Married** originally contained observations with blank marital status, which have now been removed to avoid any sparse or undefined reference categories in the logistic model. 
+
+---
+
+# Model Selection
+
+We first drop the `Loan_ID` identifier (it carries no predictive information) and re-cast `Credit_History` as a factor, since its two values (0 and 1) represent categories, not a continuous quantity.
+
+A **full logistic regression model** is fitted using all available predictors. We then apply **stepwise variable selection** using the Akaike Information Criterion (AIC) via `step()` with chi-square test guidance. AIC penalizes model complexity, so the procedure retains a predictor only when its contribution to fit outweighs the cost of the extra parameters. 
+
+```{r model-selection}
+loan$Loan_ID <- NULL
+loan$Credit_History <- as.factor(loan$Credit_History)
+
+fit_full <- glm(Loan_Status ~ ., 
+                family = binomial(link = "logit"),
+                data = loan,
+                control = glm.control(maxit = 100))
+
+fit_step <- step(fit_full, test = "Chisq")
+
+summary(fit_step)
+exp(coef(fit_step))
+```
+
+**Stepwise selection trace:**
+
+The procedure successively dropped predictors that provided the smallest AIC improvement. Starting from AIC = 506.26, the following variables were removed in order: `Dependents`, `Gender`, `Self_Employed`, `ApplicantIncome`, `Loan_Amount_Term`, `CoapplicantIncome`, `LoanAmount`, and `Education`. The final model retains only three predictors: **`Married`**, **`Credit_History`**, and **`Property_Area`**, achieving a minimum AIC of **489.00**.
+
+**Final stepwise model summary:**
+
+The selected model is:
+
+$$\log\left(\frac{π}{1-π}\right) = -3.257 + 0.556\,\text{(MarriedYes)} + 3.848\,\text{(CreditHistory1)} + 1.042\,\text{(SemiUrban)} + 0.268\,\text{(Urban)}$$
+
+Interpreting the coefficients and their exponentiated odds ratios:
+
+- **Intercept** ($\hat{\beta}_0 = -3.2567$): This represents the log-odds of loan approval for an unmarried applicant with no credit history in a rural area (all predictors are set to zero). 
+
+- **`MarriedYes`** is clearly statistically significant as indicated by its p-value being less than 0.05 ($p = 0.017523 > 0.05$), suggesting a meaningful contribution to the logistic model. It has an odds ratio value of $\exp(0.556) \approx 1.74$ which means that married applicants have about 1.74 times higher odds of approval compared to unmarried applicants. This modest but meaningful positive association with loan approval leads to the sentiment that those that are married tend to be percieved as more financial stable and loan-worthy than those that are not married.
+
+- **`Credit_History1`** is by far the most important predictor ($\hat{\beta} = 3.848$, $p < 2 \times 10^{-16}$). Having a positive credit history is associated with an odds of approval **46.9 times higher** than having no credit history, holding all predictors constant. This finding aligns strongly with real-world lending practice, where credit history is the primary determinant of risk.
+
+- **`Property_AreaSemiurban`** is the second most significant predictor ($\hat{\beta} = 1.042$, $p = 0.000294$). Applicants from semiurban areas have odds of approval approximately **2.84 times higher** than those in rural areas. This may reflect that semiurban properties offer better collateral liquidity.
+
+- **`Property_AreaUrban`** is not statistically significant ($p = 0.329 > 0.05$), suggesting that urban applicants are not meaningfully different from rural ones after controlling for credit history and marital status.
+
+---
+
+# Model Diagnostics
+
+## Variance Inflation Factor (VIF)
+
+We check for **multicollinearity** among the retained predictors using the Generalized VIF (GVIF), which accounts for the multi-level nature of categorical variables. Multicollinearity issues are detected through the presence of VIF values greater than 10.
+
+```{r diagnostics-vif}
+vif(fit_step)
+```
+
+All GVIF values (and their degree-of-freedom adjusted equivalents, $\text{GVIF}^{1/(2\cdot\text{Df})}$) are extremely close to 1.0, confirming that there is **no meaningful multicollinearity** among `Married`, `Credit_History`, and `Property_Area`. The predictors are effectively independent of each other, which validates both the stability and interpretability of the coefficient estimates.
+
+## Linearity of the Log-Odds
+
+Although the final stepwise model did not keep any continuous predictors, we must still verify the assumption of linearity for the continuous variables present in the full model by plotting the log-odds (linear predictor) against each continuous variable using a LOWESS smoother.
+
+```{r}
+pred_link <- predict(fit_step, type = "link")
+
+vars <- c("ApplicantIncome", "CoapplicantIncome", "LoanAmount", "Loan_Amount_Term")
+
+for (v in vars) {
+  print(
+    ggplot(data.frame(x = loan[[v]], pred = pred_link), aes(x, pred)) +
+      geom_point(alpha = 0.5) +
+      geom_smooth(method = "lowess") +
+      ggtitle(v)
+  )
+}
+```
+
+The LOWESS curve shows an approximately linear trend, ensuring the validity of the linearity assumption for the log-odds. All of the continuous predictors (ApplicantIncome, CoapplicantIncome, LoanAmount, Loan_Amount_Term) were examined using LOWESS smoothing where the result shows that each one of them exhibited an approximately linear relationship with the log-odds, supporting and validating the linearity assumption.
+
+## Pseudo R-Squared and Goodness of Fit
+
+Since ordinary $R^2$ is not defined for logistic regression, we use **pseudo R-squared** measures.
+
+```{r diagnostics-fit}
+pR2(fit_step)
+```
+
+- **McFadden's $R^2$ = 0.265**: This is a commonly-used pseudo-$R^2$ for logistic regression. Values in the range 0.20–0.40 are generally considered to indicate good model fit. Our value of ~0.27 reflects a **reasonably well-fitting model**.
+- **Cox-Snell $R^2$ ($r^2_{ML}$) = 0.279**: Comparable in interpretation to McFadden's, this confirms moderate explanatory power.
+- **Nagelkerke $R^2$ ($r^2_{CU}$) = 0.394**: A rescaled version of Cox-Snell that reaches a maximum of 1. The reported value of 0.394 indicates the model explains almost 40% of the maximum achievable log-likelihood improvement over the null (intercept-only) model, which is solid for a parsimonious three-predictor model.
+- **The log-likelihood ratio $G^2$ = 172.94** represents a substantial and statistically significant improvement over the null model, confirming that the retained predictors collectively carry real predictive signal.
+
+## Diagnostic Plots
+
+```{r diagnostics-plots}
+par(mfrow = c(2,2))
+plot(fit_step)
+```
+
+The four standard diagnostic plots for a GLM are interpreted as follows:
+
+- **Residuals vs Fitted**: Since the outcome is binary, the residuals cluster into two horizontal bands (one for each response level), as expected. There is no systematic curvature suggesting model misspecification.
+- **Normal Q-Q**: Deviance residuals broadly follow a normal distribution in the central range, with some deviation in the tails, which is typical for binary variables and outcomes.
+- **Scale-Location**: The spread of standardized residuals is roughly constant across fitted values, providing no strong evidence of heteroscedasticity.
+- **Residuals vs Leverage**: A small number of observations have elevated leverage, but none appear to exert extreme influence (Cook's Distance well below 1 for most points), indicating that very few observations are distorting the model. 
+
+Overall, the diagnostic plots raise no red flags for the stepwise model.
+
+---
+
+# Interaction Effect
+
+Economic theory and social research both suggest that **gender and marital status interact** in shaping financial behavior and lender perception. A single woman and a married man may face systematically different credit assessments than what their individual characteristics would predict. To test this, we fit an extended model that includes a **`Gender × Married` interaction**, alongside the full set of remaining predictors.
+
+```{r interaction-model}
+fit_interaction <- glm(Loan_Status ~ Gender * Married + ApplicantIncome +
+                         CoapplicantIncome + LoanAmount + Loan_Amount_Term +
+                         Credit_History + Property_Area + Education +
+                         Dependents + Self_Employed,
+                       family = binomial(link = "logit"),
+                       data = loan,
+                       control = glm.control(maxit = 100))
+
+summary(fit_interaction)
+```
+
+```{r interaction-plot}
+# Compute mean predicted probability by Gender and Married group
+interaction_data <- loan %>%
+  mutate(pred_prob = predict(fit_interaction, type = "response")) %>%
+  group_by(Gender, Married) %>%
+  summarise(mean_prob = mean(pred_prob), .groups = "drop") %>%
+  filter(Gender %in% c("Female", "Male"), Married %in% c("No", "Yes"))
+
+ggplot(interaction_data, aes(x = Married, y = mean_prob,
+                              color = Gender, group = Gender)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3.5) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent_format()) +
+  scale_color_manual(values = c("Female" = "#E85D75", "Male" = "#3A86FF")) +
+  labs(
+    title = "Interaction Plot: Gender \u00d7 Marital Status",
+    subtitle = "Mean predicted probability of loan approval",
+    x = "Marital Status",
+    y = "Mean Predicted Probability of Approval",
+    color = "Gender"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+```
+
+The interaction plot above visualizes the mean predicted probability of loan approval across marital status groups, separately for male and female applicants. From the figure above, it can be observed that there is no interaction between these variables as the lines run nearly parallel and do not intercept. Therefore, this is a visual confirmation that gender does not meaningfully modify the effect of marital status on loan-approval probability. 
+
+If the interaction was significant, it would have implied that the effect of marital status on loan approval probability differs systematically between male and female applicants. For example, a significant positive GenderMale:MarriedYes coefficient would suggest that married men have an approval advantage over being a male or being married individually. This can be taken into context with reference to historical lender assumptions about household financial stability. On the other hand, a significant GenderFemale:MarriedNo coefficient could capture a penalty faced by single women, if perceived as dangerous borrowers. In a fair-lending regulatory context, such an interaction would raise concerns about gender-based discrimination being a key factor in such important decision-making. However, the absence of significant interaction terms reassures that marital status affects loan approval odds similarly regardless of the applicant's gender.
+
+**Interpretation of the interaction model:**
+
+- As in the stepwise model, **`Credit_History1`** ($\hat{\beta} = 3.913$, $p < 2 \times 10^{-16}$) and **`Property_AreaSemiurban`** ($\hat{\beta} = 1.086$, $p = 0.000259$) remain the only individually significant predictors.
+- **None of the `Gender × Married` interaction terms** are statistically significant. In particular:
+  - `GenderFemale:MarriedNo` ($p = 0.579$) and `GenderMale:MarriedNo` ($p = 0.618$) are far from significance.
+  - `GenderFemale:MarriedYes` and `GenderMale:MarriedYes` are **not estimable** (coded as `NA`) due to perfect aliasing with other cells in the design matrix, reflecting the sparse cross-tabulation of gender and marital status in this specific dataset.
+- The interaction model's **AIC = 507.96** is notably higher than the stepwise model's AIC of 489, indicating that adding the interaction term and the additional predictors **worsens** the model by AIC standards. 
+- The residual deviance decreases only marginally (467.96 vs 479.00), confirming that the interaction adds very little explanatory value.
+
+**Conclusion on the interaction:** There is no statistical evidence in this dataset that gender and marital status interact in their effect on loan approval. The simpler stepwise model is preferred.
+
+---
+
+# Model Evaluation
+
+## Optimal Classification Threshold
+
+By default, logistic regression uses a threshold of 0.5 to convert predicted probabilities into class labels. However, given the class imbalance in this dataset (69% approved), we determine the **optimal threshold** by minimizing the overall classification error rate across all candidate cutpoints.
+
+```{r predictions}
+prob_step <- predict(fit_step, type = "response")
+prob_inter <- predict(fit_interaction, type = "response")
+```
+
+```{r optimal-threshold}
+pred_obj <- prediction(prob_step, loan$Loan_Status)
+perf_err <- performance(pred_obj, "err", "cutoff")
+
+plot(perf_err, main = "Error Rate vs Threshold")
+
+err_values <- slot(perf_err, "y.values")[[1]]
+cutoffs <- slot(perf_err, "x.values")[[1]]
+
+best_index <- which.min(err_values)
+best_threshold <- cutoffs[best_index]
+
+best_threshold
+```
+
+The optimal threshold identified is approximately **0.644**. Following the default cutoff value of 0.5, this higher cutoff requires stronger evidence of creditworthiness before predicting approval, which is consistent with the base rate of approval being well above 50% in the training data. The error-rate-vs-threshold plot shows a clear minimized error rate around this particular value.
+
+## Confusion Matrix
+
+```{r confusion-matrix}
+pred_class <- ifelse(prob_step > best_threshold, "Y", "N")
+pred_class <- as.factor(pred_class)
+
+confusionMatrix(pred_class, loan$Loan_Status)
+```
+
+At the optimal threshold, the stepwise model achieves:
+
+| Metric                                        | Value  |
+|:----------------------------------------------|-------:|
+| **Accuracy**                                  | 78.37% |
+| **Sensitivity** (True Positive Rate for "N")  | 54.60% |
+| **Specificity** (True Negative Rate for "Y")  | 89.01% |
+| **Positive Predictive Value**                 | 68.99% |
+| **Negative Predictive Value**                 | 81.41% |
+| **Kappa**                                     |  0.463 |
+
+The **accuracy of 78.37%** significantly exceeds the No Information Rate of 69.19% ($p = 1.22 \times 10^{-6}$), confirming that the model is highly predictive and not merely benefiting from the class imbalance.
+
+The **high specificity (89.01%)** means the model correctly identifies 89% of actual denials (N) as denials and rarely misclassifies a bad applicant as creditworthy. The **lower sensitivity (54.6%)** reveals that only about half of the actual approvals (Y) are correctly classified as approvals at this threshold, which is a direct consequence of raising the cutoff to 0.644. In a lending context, a practitioner may wish to adjust this trade-off depending on whether the cost of a bad loan or the cost of a missed customer is higher.
+
+The **Kappa of 0.463** reflects moderate agreement between predictions and actual outcomes beyond chance, consistent with a model that is useful but not perfect.
+
+It is important to note that this evaluation was conducted on a training dataset, which may lead to optimistic performance estimates and results. To ensure and further evaluate the model, a validation and/or test split would provide a more realistic assessment along with more reliable predictions.
+
+## ROC Curve and AUC Comparison
+
+```{r roc-auc}
+roc1 <- roc(loan$Loan_Status, prob_step)
+roc2 <- roc(loan$Loan_Status, prob_inter)
+
+plot(roc1, col = "blue", main = "ROC Curve Comparison")
+lines(roc2, col = "red")
+
+legend("bottomright",
+       legend = c("Step Model", "Interaction Model"),
+       col = c("blue", "red"),
+       lwd = 2)
+
+auc(roc1)
+auc(roc2)
+```
+
+```{r error-curve}
+plot(performance(pred_obj, "err"), col = "darkgreen", main = "Error Curve")
+```
+
+**ROC and AUC results:**
+
+| Model              |   AUC   |
+|:-------------------|:-------:|
+| Stepwise model     | **0.793** |
+| Interaction model  | **0.811** |
+
+Both models perform well above the random baseline (AUC = 0.5). The **interaction model marginally outperforms the stepwise model in AUC** (0.811 vs 0.793), suggesting that the additional predictors it includes (even if not individually significant) collectively contribute a small amount of discrimination ability across all thresholds.
+
+Building on this, when weighing the AUC gain (+0.018) against the AIC penalty, the **stepwise model remains the preferred choice** for deployment further establishing it as the more parsimonious, interpretable, and less susceptible to overfitting model, at a relatively low cost in discriminatory power.
+
+The **error curve** for the stepwise model confirms that the overall error rate is minimized around the 0.64 threshold identified earlier, and that the model maintains a low error rate across a broad range of thresholds, indicating robustness to threshold selection.
+
+---
+
+# Conclusion
+
+This project developed and evaluated a logistic regression model for predicting loan approval status from a set of applicant and loan characteristics. The key findings are:
+
+1. **Credit history is the dominant predictor.** Having a positive credit history is associated with odds of loan approval nearly 47 times higher than having no credit history. This result is statistically overwhelming and practically sensible, mirroring the central role credit history plays in real-world credit scoring.
+
+2. **Property location matters.** Applicants in semiurban areas enjoy significantly higher odds of approval (~2.8×) compared to rural applicants, possibly reflecting differences in property valuations and collateral quality. Urban applicants were not distinguishable from rural ones after controlling for other variables.
+
+3. **Marital status has a marginal group-level effect.** Marital status was retained by the stepwise procedure (likelihood ratio $p \approx 0.04$) and showed a statistically significant but modest effect, with married applicants having higher odds of approval than non-married applicants. 
+
+4. **The stepwise model (AIC = 489) is slightly preferred over the interaction model (AIC = 508).** Despite the interaction model achieving a marginally higher AUC (0.811 vs 0.793), its greater complexity is not warranted given the non-significance of all interaction terms and the more favorable AIC of the parsimonious model.
+
+5. **The model achieves solid predictive performance.** At the optimal threshold of 0.644, the stepwise model's evaulation metrics all show strong results that are meaningfully above chance with an accuracy of about 78%, a specificity of 89%, as well as a Kappa of 0.46. The McFadden pseudo-$R^2$ of 0.267 and Nagelkerke $R^2$ of 0.396 further confirm acceptable goodness of fit.
+
+**Limitations and future work:** The comprehensive analysis is conducted on a relatively small dataset (529 observations) with some data quality issues, such as several blank observations in Gender, Married, and Self_Employed. A larger, cleaner dataset might reveal additional significant predictors. Furthermore, the model was evaluated on the same data used for training (no held-out test set), which risks optimistic performance estimates; cross-validation or a train/test split would provide a stronger assessment. Future work could also explore non-linear extensions (e.g., adding polynomial terms for income) or alternative classifiers such as decision trees or random forests to allow for stronger and more thorough comparisons.
+
+# Reference
+AI Chat Link: https://chatgpt.com/share/69d00e05-55d0-8329-81ce-cda75c8f3a0e
+
+
